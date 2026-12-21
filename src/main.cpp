@@ -3,6 +3,7 @@
 #include "display.h"
 #include "ble_link.h"
 #include "ui.h"
+#include "power.h"
 
 LGFX tft;
 static NavState view;        // loop()'s own copy of the state
@@ -23,6 +24,7 @@ void setup() {
   Serial.setTxTimeoutMs(0);  // never block when no PC is reading the USB port
   delay(300);
   Serial.println("\nMotoNav starting");
+  powerBegin();              // first: goes back to sleep if the cell is still too low
 
   tft.init();
   tft.setRotation(0);        // portrait, USB at the bottom; 2 = upside down
@@ -44,13 +46,21 @@ void loop() {
   bool clockTick = (m != lastMinute);
   if (clockTick) lastMinute = m;
 
-  if (changed || clockTick) uiDraw(view, clockTick);
+  bool batChanged = powerUpdate();
+  if (batChanged) {
+    const BatteryInfo &b = powerInfo();
+    Serial.printf("[BAT] %u mV  %u%%%s\n", b.mV, b.pct, b.present ? (b.warn ? "  LOW" : "") : "  (no battery)");
+    if (b.present) watch.setBattery(b.pct);   // shows in the Chronos app
+  }
+
+  if (changed || clockTick || batChanged) uiDraw(view, clockTick, batChanged);
 
   static uint32_t lastBeat = 0;
   if (millis() - lastBeat > 5000) {
     lastBeat = millis();
-    Serial.printf("[ALIVE] %lus  heap %u  BLE %s\n", millis() / 1000,
-                  ESP.getFreeHeap(), view.connected ? "connected\n" : "advertising\n");
+    Serial.printf("[ALIVE] %lus  heap %u  BLE %s  bat %u mV\n", millis() / 1000,
+                  ESP.getFreeHeap(), view.connected ? "connected" : "advertising",
+                  powerInfo().mV);
   }
 
   delay(50);                 // ~20 Hz

@@ -1,5 +1,6 @@
 #include "ui.h"
 #include "config.h"
+#include "power.h"
 
 static LGFX *tft;
 static LGFX_Sprite statusSpr, navSpr, musicSpr;
@@ -48,20 +49,60 @@ static void drawNavIcon(LGFX_Sprite &spr, const uint8_t *icon, int ox, int oy) {
   }
 }
 
+// ---------- status bar ----------
+// Layout, left to right (all positions derived from real text widths, so nothing overlaps):
+//   [dot] N12 M4 ............ [battery] 100%   14:35
+//   PAD                            GAP_ICON  GAP  PAD
+static const int SB_PAD      = 6;   // screen edge margin
+static const int SB_GAP      = 12;  // gap between the battery group and the clock
+static const int SB_GAP_ICON = 4;   // gap between the battery icon and its percent
+static const int BAT_W = 20, BAT_H = 10, BAT_NUB = 2;
+
+// Battery icon at (x, y-centre) followed by its percent, left-aligned.
+static void drawBattery(LGFX_Sprite &g, int x, int y) {
+  const BatteryInfo &b = powerInfo();
+  const int top = y - BAT_H / 2;
+  uint32_t col = !b.present ? COL_DIM : b.low ? COL_WARN : COL_TEXT;
+  g.drawRect(x, top, BAT_W, BAT_H, col);
+  g.fillRect(x + BAT_W, top + 3, BAT_NUB, BAT_H - 6, col);    // terminal nub
+  if (b.present) {
+    int fill = (BAT_W - 4) * b.pct / 100;
+    if (fill < 1 && b.pct > 0) fill = 1;
+    g.fillRect(x + 2, top + 2, fill, BAT_H - 4, b.low ? COL_WARN : COL_ACCENT);
+  }
+  g.setTextDatum(middle_left);
+  g.setTextColor(col);
+  g.drawString(b.present ? String(b.pct) + "%" : String("USB"), x + BAT_W + BAT_NUB + SB_GAP_ICON, y);
+}
+
 // ---------- zones ----------
 static void drawStatus(const NavState &s) {
   auto &g = statusSpr;
+  const int cy = STATUS_H / 2;
   g.fillScreen(COL_BG);
   g.setFont(&fonts::DejaVu12);
-  g.setTextDatum(middle_left);
-  g.fillCircle(10, STATUS_H / 2, 5, s.connected ? COL_ACCENT : COL_WARN);
-  g.setTextColor(COL_DIM);
-  g.drawString(s.connected ? "Phone" : "No phone", 20, STATUS_H / 2);
-  // debug counters: how many nav / music packets Chronos has sent
-  g.drawString("N" + String(s.navPkts) + " M" + String(s.musicPkts), 100, STATUS_H / 2);
+
+  // Right: clock, right-aligned. Width reserved for "00:00" so the battery never shifts.
+  const int clockW = g.textWidth("00:00");
   g.setTextDatum(middle_right);
   g.setTextColor(COL_TEXT);
-  g.drawString(clockText(), SCREEN_W - 6, STATUS_H / 2);
+  g.drawString(clockText(), SCREEN_W - SB_PAD, cy);
+
+  // Middle-right: battery group, width reserved for the widest label ("100%").
+  const int batGroupW = BAT_W + BAT_NUB + SB_GAP_ICON + g.textWidth("100%");
+  const int batX = SCREEN_W - SB_PAD - clockW - SB_GAP - batGroupW;
+  drawBattery(g, batX, cy);
+
+  // Left: connection dot (green = phone connected, red = not).
+  const int dotR = 5;
+  g.fillCircle(SB_PAD + dotR, cy, dotR, s.connected ? COL_ACCENT : COL_WARN);
+
+  // Debug counters (nav / music packets), clipped to the space before the battery.
+  const int cntX = SB_PAD + 2 * dotR + 8;
+  g.setTextDatum(middle_left);
+  g.setTextColor(COL_DIM);
+  g.drawString(fitText(g, "N" + String(s.navPkts) + " M" + String(s.musicPkts), batX - SB_GAP - cntX), cntX, cy);
+
   g.drawFastHLine(0, STATUS_H - 1, SCREEN_W, 0x333333u);
   g.pushSprite(tft, 0, 0);
 }
@@ -80,6 +121,11 @@ static void drawClockScreen(const NavState &s) {
   if (timeValid()) g.drawString(watch.getTime("%a %d %b"), SCREEN_W / 2, 135);
 
   g.setFont(&fonts::DejaVu12);
+  if (powerInfo().present && powerInfo().warn) {
+    g.setTextColor(COL_WARN);
+    g.drawString("LOW BATTERY - charge soon", SCREEN_W / 2, 175);
+    return;
+  }
   const char *hint = !s.connected ? "Pair in the Chronos app"
                                   : "Start Google Maps navigation";
   g.drawString(hint, SCREEN_W / 2, 175);
@@ -182,9 +228,20 @@ void uiBegin(LGFX &t) {
   if (!ok) Serial.println("[UI] sprite alloc failed");
 }
 
-void uiDraw(const NavState &s, bool clockTick) {
-  if (s.statusDirty || clockTick) drawStatus(s);
-  // the big clock only shows when not navigating
-  if (s.navDirty || (clockTick && !(s.connected && s.navActive))) drawNav(s);
+void uiDraw(const NavState &s, bool clockTick, bool batDirty) {
+  if (s.statusDirty || clockTick || batDirty) drawStatus(s);
+  // the big clock (and its low-battery hint) only shows when not navigating
+  if (s.navDirty || ((clockTick || batDirty) && !(s.connected && s.navActive))) drawNav(s);
   if (s.musicDirty) drawMusic(s);
+}
+
+void uiDrawBatteryEmpty() {
+  tft->fillScreen(TFT_BLACK);
+  tft->setTextDatum(middle_center);
+  tft->setFont(&fonts::DejaVu24);
+  tft->setTextColor(COL_WARN, COL_BG);
+  tft->drawString("Battery empty", SCREEN_W / 2, 140);
+  tft->setFont(&fonts::DejaVu12);
+  tft->setTextColor(COL_DIM, COL_BG);
+  tft->drawString("Charge, then switch off and on", SCREEN_W / 2, 180);
 }
